@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 from dataclasses import replace
 from pathlib import Path
 
 import hydra
 import numpy as np
 import torch
+import torch.distributed as dist
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader, Dataset, random_split
 from torch.utils.data.distributed import DistributedSampler
@@ -30,6 +32,7 @@ from stern.data.loaders import (
     LabelledDataset,
     build_probe_loader,
     identity_disjoint_split,
+    identity_folds,
 )
 from stern.data.probe_windows import VAWindowDataset, make_temporal_transform
 from stern.models import VideoMAEVARegressor
@@ -93,7 +96,20 @@ def run_train_stage(
         world_size=world_size,
         num_workers=int(cfg.train.get("num_workers", 0)),
     )
-    if str(cfg.train.get("split", "random")) == "identity":
+    split = str(cfg.train.get("split", "random"))
+    if split == "identity_cv":
+        # Model selection by identity fold: fold k's identities validate and
+        # the rest train. Point the config at the fit manifest only, so no
+        # selection reads the scored identities.
+        folds = identity_folds(labelled.records, int(cfg.train.cv_folds))
+        val_ids = folds[int(cfg.train.cv_fold)]
+        train_ids = set().union(*folds) - val_ids
+        train_loader, val_loader = _make_loaders(
+            _window_dataset(cfg, labelled, train_ids),
+            _window_dataset(cfg, labelled, val_ids),
+            **loader_kwargs,
+        )
+    elif split == "identity":
         # Identity-disjoint and seed-independent, so held-out windows share no
         # clip or actor with training and seed-paired runs score on one set.
         fit_ids, scored_ids = identity_disjoint_split(
@@ -172,6 +188,8 @@ def run_train_stage(
     result: dict = {}
     final: dict = {}
     epochs_run = 0
+    patience = cfg.train.get("early_stop_patience", None)
+    stale = 0  # epochs since the last improvement; restarts at 0 on resume
     for epoch in range(start_epoch, int(cfg.train.epochs)):
         epochs_run += 1
         set_sampler_epoch(train_loader, epoch)
@@ -228,6 +246,7 @@ def run_train_stage(
                 )
             if bool(cfg.train.get("save_latest", True)):
                 ckpt_io.save(latest_path, payload)
+            stale = 0 if improved else stale + 1
 
             # Rewrite the result each epoch, as pretrain.py does. The watcher's
             # stall detector then sees a live mtime for probe runs too.
@@ -237,12 +256,21 @@ def run_train_stage(
                 results_root=cfg.train.results_root,
                 overwrite=True,
             )
+        if patience is not None and _rank0_decides(
+            stale >= int(patience), world_size=world_size, device=device
+        ):
+            break
 
     if writer is not None:
         writer.close()
     if rank == 0:
+        # `result` is the best epoch, `final_*` the last one. When validation is
+        # the scored split, only `final_*` is free of selection on it.
         write_result_json(
-            result, cfg, results_root=cfg.train.results_root, overwrite=True
+            {**result, **{f"final_{k}": v for k, v in final.items()}},
+            cfg,
+            results_root=cfg.train.results_root,
+            overwrite=True,
         )
     return {
         "stage": "train",
@@ -251,6 +279,16 @@ def run_train_stage(
         "epochs_run": epochs_run,
         "start_epoch": start_epoch,
     }
+
+
+def _rank0_decides(flag: bool, *, world_size: int, device: torch.device) -> bool:
+    """Rank 0's `flag` on every rank. Only rank 0 tracks the best epoch, and a
+    rank that stops alone leaves the others waiting in the next allreduce."""
+    if world_size == 1:
+        return flag
+    decision = torch.tensor([int(flag)], device=device)
+    dist.broadcast(decision, src=0)
+    return bool(decision.item())
 
 
 def _build_optimizer(model, train_cfg) -> tuple[torch.optim.Optimizer, str]:
@@ -267,6 +305,11 @@ def _build_optimizer(model, train_cfg) -> tuple[torch.optim.Optimizer, str]:
     if name != "adamw":
         raise ValueError(f"train.optimizer must be adam or adamw, got {name!r}")
     head_lr = lr * float(train_cfg.get("head_lr_mult", 1.0))
+    layer_decay = train_cfg.get("layer_decay", None)
+    if layer_decay is not None:
+        groups = _layer_decay_groups(named, lr, float(layer_decay), head_lr)
+        wd = float(train_cfg.get("weight_decay", 0.0))
+        return torch.optim.AdamW(groups, weight_decay=wd), name
     groups = [
         {"params": [p for n, p in named if not n.startswith("head.")], "lr": lr},
         {"params": [p for n, p in named if n.startswith("head.")], "lr": head_lr},
@@ -274,6 +317,38 @@ def _build_optimizer(model, train_cfg) -> tuple[torch.optim.Optimizer, str]:
     groups = [g for g in groups if g["params"]]
     wd = float(train_cfg.get("weight_decay", 0.0))
     return torch.optim.AdamW(groups, weight_decay=wd), name
+
+
+def _layer_decay_groups(
+    named: list, lr: float, decay: float, head_lr: float
+) -> list[dict]:
+    """One AdamW group per depth: `blocks.<i>.` is layer i+1, embeddings
+    (`*embed*`, `cls_token`) layer 0, any other backbone param (the final
+    norm) the top layer at `lr`; layer l gets `lr * decay**(top - l)`."""
+    block_re = re.compile(r"\.blocks\.(\d+)\.")
+    depth = 1 + max(
+        (int(m.group(1)) for n, _ in named if (m := block_re.search(n))), default=-1
+    )
+    top = depth + 1
+    by_layer: dict[int, list] = {}
+    head = []
+    for n, p in named:
+        if n.startswith("head."):
+            head.append(p)
+            continue
+        m = block_re.search(n)
+        if m:
+            layer = int(m.group(1)) + 1
+        elif "embed" in n or "cls_token" in n:
+            layer = 0
+        else:
+            layer = top
+        by_layer.setdefault(layer, []).append(p)
+    groups = [
+        {"params": ps, "lr": lr * decay ** (top - layer)}
+        for layer, ps in sorted(by_layer.items())
+    ]
+    return groups + ([{"params": head, "lr": head_lr}] if head else [])
 
 
 def _build_scheduler(optimizer, train_cfg, *, steps_per_epoch: int):
