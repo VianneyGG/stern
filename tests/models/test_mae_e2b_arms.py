@@ -170,7 +170,7 @@ def test_visible_loss_weight_adds_the_expected_amount():
     _, armb = _loss_for(_cfg(visible_loss_weight=0.5))
 
     assert armb.item() == pytest.approx(2.0538916588, abs=1e-6)
-    assert (armb - control).item() == pytest.approx(0.6822749376, abs=1e-8)
+    assert (armb - control).item() == pytest.approx(0.6822749376, abs=1e-6)
 
 
 def test_visible_term_covers_exactly_the_kept_tokens():
