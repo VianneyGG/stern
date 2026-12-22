@@ -644,3 +644,126 @@ def test_run_train_stage_builds_levjepa_backbone_when_encoder_is_levjepa(
 
     assert calls == {"levjepa": 1}
     assert isinstance(captured_backbones[0], _StubLeVJEPAEncoder)
+
+
+# --- identity-fold CV, layer-wise LR decay, early stopping ------------------
+
+
+def test_identity_cv_folds_partition_actors_with_none_on_both_sides(
+    tmp_path, monkeypatch
+):
+    manifest_path, clip_actor = _five_actor_manifest(tmp_path)
+    monkeypatch.setattr(train_mod, "VideoMAEVARegressor", _FakeRegressor)
+    seen = _capture_datasets(monkeypatch)
+    for fold in range(3):
+        cfg = _cfg(tmp_path, manifest_path)
+        cfg.train.update(
+            {"split": "identity_cv", "cv_folds": 3, "cv_fold": fold, "epochs": 1}
+        )
+        cfg.experiment.name = f"fold{fold}"
+        train_mod.run_train_stage(
+            cfg, rank=0, world_size=1, local_rank=0, device=torch.device("cpu")
+        )
+
+    folds = []
+    for train_ds, val_ds in seen:
+        train_actors = {clip_actor[c] for c in _clips(train_ds)}
+        val_actors = {clip_actor[c] for c in _clips(val_ds)}
+        assert train_actors.isdisjoint(val_actors)
+        assert train_actors | val_actors == {f"actor{i}" for i in range(5)}
+        folds.append(val_actors)
+    # Round-robin over the sorted ids: deterministic, and every actor is
+    # held out exactly once across the three folds.
+    assert folds == [{"actor0", "actor3"}, {"actor1", "actor4"}, {"actor2"}]
+
+
+class _FakeBlockedBackbone(nn.Module):
+    """Parameter names shaped like the HF LeVJEPA's `encoder.*` tree."""
+
+    def __init__(self, depth: int = 3):
+        super().__init__()
+        self.encoder = nn.Module()
+        self.encoder.patch_embed = nn.Linear(2, 2)
+        self.encoder.cls_token = nn.Parameter(torch.zeros(1, 1, 2))
+        self.encoder.blocks = nn.ModuleList(nn.Linear(2, 2) for _ in range(depth))
+        self.encoder.norm = nn.LayerNorm(2)
+
+
+class _FakeBlockedRegressor(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = _FakeBlockedBackbone()
+        self.head = nn.Linear(2, 2)
+
+
+def test_layer_decay_scales_each_depth_geometrically_below_the_top():
+    model = _FakeBlockedRegressor()
+    train_cfg = OmegaConf.create(
+        {
+            "optimizer": "adamw",
+            "learning_rate": 1e-4,
+            "head_lr_mult": 10.0,
+            "layer_decay": 0.5,
+            "weight_decay": 0.05,
+        }
+    )
+    optimizer, _ = train_mod._build_optimizer(model, train_cfg)
+    lr_of = {id(p): g["lr"] for g in optimizer.param_groups for p in g["params"]}
+    enc = model.backbone.encoder
+    # depth 3: embeddings are layer 0, block i is layer i+1, final norm is 4.
+    assert lr_of[id(enc.patch_embed.weight)] == pytest.approx(1e-4 * 0.5**4)
+    assert lr_of[id(enc.cls_token)] == pytest.approx(1e-4 * 0.5**4)
+    assert lr_of[id(enc.blocks[0].weight)] == pytest.approx(1e-4 * 0.5**3)
+    assert lr_of[id(enc.blocks[2].bias)] == pytest.approx(1e-4 * 0.5**1)
+    assert lr_of[id(enc.norm.weight)] == pytest.approx(1e-4)
+    assert lr_of[id(model.head.weight)] == pytest.approx(1e-3)
+    assert len(lr_of) == len(list(model.parameters()))
+
+
+def test_early_stop_halts_after_patience_epochs_without_improvement(
+    tmp_path, monkeypatch
+):
+    manifest_path, _ = _five_actor_manifest(tmp_path)
+    monkeypatch.setattr(train_mod, "VideoMAEVARegressor", _FakeRegressor)
+    scores = iter([0.30, 0.40, 0.35, 0.33, 0.90])
+    monkeypatch.setattr(
+        train_mod,
+        "_validate",
+        lambda *a, **k: {"val_ccc_v": 0.0, "val_ccc_a": 0.0, "mean_ccc": next(scores)},
+    )
+    cfg = _cfg(tmp_path, manifest_path)
+    cfg.train.update({"split": "identity", "epochs": 5, "early_stop_patience": 2})
+
+    out = train_mod.run_train_stage(
+        cfg, rank=0, world_size=1, local_rank=0, device=torch.device("cpu")
+    )
+
+    # Best at epoch 2; epochs 3 and 4 fail to beat it -> stop before epoch 5.
+    assert out["epochs_run"] == 4
+    assert out["mean_ccc"] == pytest.approx(0.40)
+    # The result JSON keeps the best epoch and adds the last one alongside.
+    (written,) = (tmp_path / "results").rglob("*.json")
+    metrics = json.loads(written.read_text())["metrics"]
+    assert metrics["mean_ccc"] == pytest.approx(0.40)
+    assert metrics["final_mean_ccc"] == pytest.approx(0.33)
+
+
+def _stop_worker(rank: int, init_file: str, out) -> None:
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+    )
+    # Only rank 0 tracks the best epoch, so only it wants to stop.
+    out[rank] = train_mod._rank0_decides(
+        rank == 0, world_size=2, device=torch.device("cpu")
+    )
+    torch.distributed.destroy_process_group()
+
+
+def test_early_stop_decision_reaches_the_ranks_that_do_not_track_it(tmp_path):
+    ctx = torch.multiprocessing.get_context("spawn")
+    with ctx.Manager() as manager:
+        out = manager.dict()
+        torch.multiprocessing.spawn(
+            _stop_worker, args=(str(tmp_path / "init"), out), nprocs=2
+        )
+        assert dict(out) == {0: True, 1: True}

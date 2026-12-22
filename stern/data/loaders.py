@@ -114,3 +114,13 @@ def identity_disjoint_split(
     scored_ids = set(identity_ids[-n_scored:])
     fit_ids = set(identity_ids) - scored_ids
     return fit_ids, scored_ids
+
+
+def identity_folds(records: list[ManifestRecord], n_folds: int) -> list[set[str]]:
+    """Split the identities in `records` into `n_folds` disjoint sets.
+
+    Identities are dealt round-robin over the sorted ids, with no seed, so fold
+    k holds the same identities in every run (as in `identity_disjoint_split`).
+    """
+    identity_ids = sorted({record.identity_id for record in records})
+    return [set(identity_ids[k::n_folds]) for k in range(n_folds)]

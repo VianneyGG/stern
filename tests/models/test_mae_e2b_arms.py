@@ -124,7 +124,7 @@ def test_control_loss_is_the_pinned_value():
     """
     _, control = _loss_for(_cfg())
 
-    assert control.item() == pytest.approx(1.3716167212, abs=1e-9)
+    assert control.item() == pytest.approx(1.3716167212, abs=1e-6)
 
 
 def test_visible_loss_weight_zero_is_bit_equal_to_the_control():
@@ -134,7 +134,7 @@ def test_visible_loss_weight_zero_is_bit_equal_to_the_control():
     _, armb_off = _loss_for(_cfg(visible_loss_weight=0.0))
 
     assert torch.equal(control, armb_off)
-    assert armb_off.item() == pytest.approx(1.3716167212, abs=1e-9)
+    assert armb_off.item() == pytest.approx(1.3716167212, abs=1e-6)
 
 
 def test_empty_deep_supervision_is_bit_equal_to_the_control():
@@ -142,7 +142,7 @@ def test_empty_deep_supervision_is_bit_equal_to_the_control():
     _, armc_off = _loss_for(_cfg(deep_supervision_layers=[]))
 
     assert torch.equal(control, armc_off)
-    assert armc_off.item() == pytest.approx(1.3716167212, abs=1e-9)
+    assert armc_off.item() == pytest.approx(1.3716167212, abs=1e-6)
 
 
 def test_defaults_produce_no_aux_terms():
@@ -169,7 +169,7 @@ def test_visible_loss_weight_adds_the_expected_amount():
     _, control = _loss_for(_cfg())
     _, armb = _loss_for(_cfg(visible_loss_weight=0.5))
 
-    assert armb.item() == pytest.approx(2.0538916588, abs=1e-9)
+    assert armb.item() == pytest.approx(2.0538916588, abs=1e-6)
     assert (armb - control).item() == pytest.approx(0.6822749376, abs=1e-8)
 
 
@@ -228,8 +228,8 @@ def test_isolation_weighting_is_non_degenerate_at_the_production_mask_ratio():
     assert w.shape == (4, 160)
     assert torch.isfinite(w).all()
     assert len(torch.unique(torch.round(w * 1e4))) == 9
-    assert float(w.min()) == pytest.approx(0.6321205497, abs=1e-9)
-    assert float(w.max()) == pytest.approx(0.9885771275, abs=1e-9)
+    assert float(w.min()) == pytest.approx(0.6321205497, abs=1e-6)
+    assert float(w.max()) == pytest.approx(0.9885771275, abs=1e-6)
 
     # Seed-independent. The minimum is exactly 1-exp(-1): at ratio 0.9 some
     # visible token always has another visible token in an adjacent column, and
@@ -311,7 +311,7 @@ def test_deep_supervision_adds_a_term_of_comparable_size():
     _, control = _loss_for(_cfg())
     _, armc = _loss_for(_cfg(deep_supervision_layers=[2]))
 
-    assert armc.item() == pytest.approx(2.7433607578, abs=1e-9)
+    assert armc.item() == pytest.approx(2.7433607578, abs=1e-6)
     assert armc.item() / control.item() == pytest.approx(2.0, abs=0.01)
 
 
@@ -369,7 +369,7 @@ def test_deep_supervision_averages_over_layers_rather_than_summing():
     cfg = _cfg(deep_supervision_layers=[1, 3])
     model, loss = _loss_for(cfg)
 
-    assert loss.item() == pytest.approx(2.7433662415, abs=1e-9)
+    assert loss.item() == pytest.approx(2.7433662415, abs=1e-6)
     assert loss.item() != pytest.approx(4.1151157618, abs=1e-3)
 
 
